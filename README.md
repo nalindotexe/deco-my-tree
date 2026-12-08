@@ -97,3 +97,40 @@ VITE_DEMO_MODE=true npm run dev
 
 Production builds must **not** set `VITE_DEMO_MODE=true`. The preview owner account
 is fake and the demo does not connect to the production backend.
+
+### Reconnect and diagnose MongoDB
+
+In Atlas, open the existing cluster, resume it if paused, and choose Connect → Drivers → Python.
+Use a database user with read/write privileges on the existing database, not your Atlas login.
+Add the backend service's outbound IP ranges to Atlas Network Access (for local testing, add your
+current IP temporarily). If inserting credentials manually, URL-encode special characters in
+the username and password. Keep the URI in the backend environment only. Do not use a VITE_
+variable for secrets. See [Atlas connection instructions](https://www.mongodb.com/docs/atlas/connect-to-database-deployment/).
+
+Copy `backend/.env.example` to `backend/.env` for local testing and edit it securely. Use
+the existing database name for the production service; use a separate test database locally.
+After installing Python dependencies, run this read-only check from the repository root:
+
+```sh
+python -m backend.check_database
+```
+
+Expect a successful ping, counts for users/trees/messages, and zero duplicate username groups.
+The diagnostic prints counts only and never prints credentials, usernames, or messages. It does
+not create indexes or modify records. The password migration dry run also makes no changes.
+If the check reports missing collections or unexpected counts, stop and verify the database name.
+When the updated backend is deployed, requesting its root URL (/) should return status 200
+and the active season; a failed database ping returns 503.
+
+### Frontend hosting (Vercel)
+
+If using Vercel, select Vite, repository root, build command `npm run build`,
+install command `npm ci`, and output directory `dist`. In Environment Variables,
+set `VITE_API_URL` to your HTTPS Render service URL and leave `VITE_DEMO_MODE` unset
+(or false). Rebuild after changing these variables. Add the exact deployed frontend origin
+to `FRONTEND_ORIGINS` in Render. Never expose the database URI in Vercel frontend configuration.
+For other static hosts, use the same Vite build/output settings.
+
+Test the 2026 branch on staging with dedicated test data before switching the production
+frontend and backend. Because old clients cannot read migrated password fields, coordinate
+the production deploys and password migration, rather than auto-deploying one side first.

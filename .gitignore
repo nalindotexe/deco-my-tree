@@ -6,3 +6,5 @@ venv/
 dist/
 .pytest_cache/
 __pycache__/
+.env.*
+!.env.example

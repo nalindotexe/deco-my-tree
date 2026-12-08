@@ -144,3 +144,29 @@ def test_ornament_metadata_is_optional_and_backwards_compatible(app_db):
     assert client.post("/messages", json={**payload, "ornament": "unknown"}).status_code == 422
     assert {m["ornament"] for m in client.get(f"/messages/{tid}").json()} == {"star", "heart", "gift", "bell", "snowflake", "candy", "lantern"}
     assert db.messages.find_one({"treeId": tid, "ornament": "star"})["content"] == payload["content"]
+
+
+def test_health_checks_database_connection(app_db, monkeypatch):
+    from pymongo.errors import ConnectionFailure
+
+    client, db = app_db
+    assert client.get("/").json()["season"] == 2026
+
+    def offline(*args, **kwargs):
+        raise ConnectionFailure("test connection down")
+
+    monkeypatch.setattr(type(db), "command", offline)
+    assert client.get("/").status_code == 503
+
+
+def test_migration_dry_run_preserves_passwords(app_db, capsys):
+    from backend.migrate_passwords import migrate
+
+    _, db = app_db
+    seed_legacy(db)
+    migrate(db.users, False)
+    assert db.users.count_documents({"password": {"$exists": True}}) == 2
+    assert "old-user" not in capsys.readouterr().out
+    migrate(db.users, True)
+    assert db.users.count_documents({"password": {"$exists": True}}) == 0
+    assert main.password_matches(db.users.find_one({"id": "existing-user"}), "old")

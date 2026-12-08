@@ -1,7 +1,10 @@
 """Optional one-time migration, run only against the intended backed-up DB."""
 import argparse
 
-from .main import DB_NAME, users_col
+from pymongo import MongoClient
+from pymongo.errors import PyMongoError
+
+from .database_config import DB_NAME, connection_uri
 from .security import upgrade_legacy_password
 
 
@@ -9,12 +12,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apply", action="store_true", help="Actually remove plaintext passwords.")
     args = parser.parse_args()
-    if users_col is None:
-        raise SystemExit("Database unavailable. Check backend/.env.")
+    try:
+        uri = connection_uri()
+        if not uri:
+            raise SystemExit("Database unavailable. Check backend/.env.")
+        with MongoClient(uri, serverSelectionTimeoutMS=10000) as client:
+            client.admin.command("ping")
+            db = client[DB_NAME]
+            if "users" not in db.list_collection_names():
+                raise SystemExit("Users collection not found. Verify MONGO_DB_NAME.")
+            migrate(db.users, args.apply)
+    except (ValueError, PyMongoError):
+        raise SystemExit("Database operation failed. Verify the database configuration and permissions.") from None
+
+
+def migrate(users_col, apply):
     query = {"password": {"$exists": True}}
     count = users_col.count_documents(query)
     print(f"Database: {DB_NAME}. Accounts containing legacy plaintext password fields: {count}")
-    if not args.apply:
+    if not apply:
         print("Dry run only. Re-run with --apply after making a secure backup.")
         return
     migrated = skipped = 0

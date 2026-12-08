@@ -1,10 +1,6 @@
 import os
 import uuid
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
-from urllib.parse import quote_plus
-
-from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -16,14 +12,14 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 
 try:
+    from .database_config import DB_NAME, connection_uri
     from .security import hash_password, new_session_token, password_matches, token_digest, upgrade_legacy_password
 except ImportError:  # uvicorn main:app from backend/
+    from database_config import DB_NAME, connection_uri
     from security import hash_password, new_session_token, password_matches, token_digest, upgrade_legacy_password
 
-load_dotenv(dotenv_path=Path(__file__).parent / ".env")
 SEASON_YEAR = int(os.getenv("SEASON_YEAR", "2026"))
 LEGACY_SEASON = int(os.getenv("LEGACY_SEASON", "2025"))
-DB_NAME = os.getenv("MONGO_DB_NAME", "decomytree")
 SESSION_DAYS = 30
 COLORS = {"red", "gold", "blue", "green", "purple", "silver"}
 ORNAMENTS = {"ball", "star", "heart", "gift", "bell", "snowflake", "candy", "lantern"}
@@ -41,15 +37,11 @@ app.add_middleware(
     allow_headers=["Authorization", "Content-Type"],
 )
 
-MONGO_URI = os.getenv("MONGO_URI")
-MONGO_USER = os.getenv("MONGO_USER")
-MONGO_PASSWORD = os.getenv("MONGO_PASSWORD")
-MONGO_CLUSTER = os.getenv("MONGO_CLUSTER")
-if MONGO_URI and not MONGO_URI.startswith(("mongodb://", "mongodb+srv://")):
+try:
+    MONGO_URI = connection_uri()
+except ValueError:
     MONGO_URI = None
-if not MONGO_URI and MONGO_USER and MONGO_PASSWORD and MONGO_CLUSTER:
-    cluster = MONGO_CLUSTER.replace("mongodb+srv://", "").strip("/")
-    MONGO_URI = f"mongodb+srv://{quote_plus(MONGO_USER)}:{quote_plus(MONGO_PASSWORD)}@{cluster}/?retryWrites=true&w=majority"
+    print("Invalid MongoDB connection string; check MONGO_URI.")
 
 client = db = users_col = trees_col = msgs_col = sessions_col = None
 if MONGO_URI:
@@ -169,6 +161,7 @@ def tree_view(tree, user):
 @app.get("/")
 def read_root():
     check_db()
+    users_col.database.command("ping")
     return {"status": "DecoMyTree API running & DB Connected", "season": SEASON_YEAR}
 
 
