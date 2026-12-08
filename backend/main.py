@@ -26,6 +26,7 @@ LEGACY_SEASON = int(os.getenv("LEGACY_SEASON", "2025"))
 DB_NAME = os.getenv("MONGO_DB_NAME", "decomytree")
 SESSION_DAYS = 30
 COLORS = {"red", "gold", "blue", "green", "purple", "silver"}
+ORNAMENTS = {"ball", "star", "heart", "gift", "bell", "snowflake", "candy", "lantern"}
 
 limiter = Limiter(key_func=get_remote_address)
 app = FastAPI()
@@ -98,6 +99,7 @@ class MessageCreate(BaseModel):
     content: str = Field(min_length=1, max_length=300)
     sender: str = Field(max_length=20)
     color: str = Field(max_length=20)
+    ornament: str = Field(default="ball", max_length=20)
 
 
 bearer = HTTPBearer(auto_error=False)
@@ -256,16 +258,17 @@ def add_message(request: Request, msg_in: MessageCreate):
     tree = find_tree(msg_in.treeId)
     if season_of(tree) != SEASON_YEAR:
         raise HTTPException(status_code=409, detail="This tree is archived.")
-    if not msg_in.content.strip() or msg_in.color not in COLORS:
+    if not msg_in.content.strip() or msg_in.color not in COLORS or msg_in.ornament not in ORNAMENTS:
         raise HTTPException(status_code=422, detail="Invalid message or ornament color.")
     message = {
         "id": str(uuid.uuid4()), "treeId": tree["id"], "content": msg_in.content,
         "sender": msg_in.sender.strip() or "Anonymous", "color": msg_in.color,
+        "ornament": msg_in.ornament,
         "createdAt": now_utc().isoformat(),
     }
     msgs_col.insert_one(message)
     # Messages remain plaintext in MongoDB, not in public API responses.
-    return {"id": message["id"], "treeId": tree["id"], "color": message["color"]}
+    return {"id": message["id"], "treeId": tree["id"], "color": message["color"], "ornament": message["ornament"]}
 
 
 @app.get("/messages/{tree_id}")
@@ -278,6 +281,7 @@ def get_messages(tree_id: str, response: Response, user=Depends(optional_user)):
     msgs.sort(key=lambda m: m["createdAt"], reverse=True)
     return [{
         "id": m["id"], "treeId": m["treeId"], "color": m["color"],
+        "ornament": m.get("ornament", "ball"),
         "createdAt": m["createdAt"], "sender": m["sender"] if owner else None,
         "content": m["content"] if owner and not locked else None,
         "canRead": owner and not locked,

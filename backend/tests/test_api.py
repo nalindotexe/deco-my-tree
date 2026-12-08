@@ -130,3 +130,17 @@ def test_signup_logout_expired_session_and_validation(app_db):
     db.sessions.update_one({"tokenHash": main.token_digest(token)}, {"$set": {"expiresAt": main.now_utc() - timedelta(seconds=1)}})
     assert client.get("/me", headers=auth(token)).status_code == 401
     assert client.post("/messages", json={"treeId": "does-not-exist", "sender": "A", "content": "hi", "color": "red"}).status_code == 404
+
+
+def test_ornament_metadata_is_optional_and_backwards_compatible(app_db):
+    client, db = app_db
+    seed_legacy(db)
+    assert client.get("/messages/old-tree").json()[0]["ornament"] == "ball"
+    owner = auth(login(client).json()["token"])
+    tid = client.post("/trees", headers=owner, json={"name": "Decorations"}).json()["id"]
+    payload = {"treeId": tid, "content": "Happy holidays", "sender": "A friend", "color": "gold"}
+    for kind in ("star", "heart", "gift", "bell", "snowflake", "candy", "lantern"):
+        assert client.post("/messages", json={**payload, "ornament": kind}).status_code == 200
+    assert client.post("/messages", json={**payload, "ornament": "unknown"}).status_code == 422
+    assert {m["ornament"] for m in client.get(f"/messages/{tid}").json()} == {"star", "heart", "gift", "bell", "snowflake", "candy", "lantern"}
+    assert db.messages.find_one({"treeId": tid, "ornament": "star"})["content"] == payload["content"]

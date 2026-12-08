@@ -76,3 +76,24 @@ npm run build
 ```
 
 Tests use an in-memory fake MongoDB database, never production records. Use a staging database for a real MongoDB integration smoke test, particularly indexes, TTL and migration, before merging for production.
+
+## 3D frontend and demo preview
+
+The redesigned interface uses Three.js with actual world-space ornaments and orbit camera.
+The snowy world, forest and mountains remain at fixed world coordinates as the camera moves.
+A Canvas 2D software renderer projects the same 3D coordinates if WebGL is unavailable.
+Drag to orbit, pinch or scroll to zoom, click an ornament or use the decorations list,
+toggle auto orbit and reset the camera.
+
+New messages accept an optional `ornament` field (ball, star, heart, gift, bell,
+snowflake, candy, lantern); old messages without it render as balls.
+No message content encryption or database collection migration is required.
+
+To run the isolated frontend demo, with seeded data and browser-local persistence only:
+
+```sh
+VITE_DEMO_MODE=true npm run dev
+```
+
+Production builds must **not** set `VITE_DEMO_MODE=true`. The preview owner account
+is fake and the demo does not connect to the production backend.
