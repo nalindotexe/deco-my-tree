@@ -1,270 +1,299 @@
 import os
 import uuid
-from datetime import datetime
-from typing import List
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote_plus
-from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-from pymongo import MongoClient
-from pymongo.errors import PyMongoError
+
 from dotenv import load_dotenv
-
-# --- RATE LIMITER IMPORTS ---
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel, Field
+from pymongo import MongoClient
+from pymongo.errors import DuplicateKeyError, PyMongoError
 from slowapi import Limiter, _rate_limit_exceeded_handler
-from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
+from slowapi.util import get_remote_address
 
-# Load .env
-env_path = Path(__file__).parent / ".env"
-load_dotenv(dotenv_path=env_path)
+try:
+    from .security import hash_password, new_session_token, password_matches, token_digest, upgrade_legacy_password
+except ImportError:  # uvicorn main:app from backend/
+    from security import hash_password, new_session_token, password_matches, token_digest, upgrade_legacy_password
 
-# --- SETUP LIMITER ---
-# This identifies users by their IP address
+load_dotenv(dotenv_path=Path(__file__).parent / ".env")
+SEASON_YEAR = int(os.getenv("SEASON_YEAR", "2026"))
+LEGACY_SEASON = int(os.getenv("LEGACY_SEASON", "2025"))
+DB_NAME = os.getenv("MONGO_DB_NAME", "decomytree")
+SESSION_DAYS = 30
+COLORS = {"red", "gold", "blue", "green", "purple", "silver"}
+
 limiter = Limiter(key_func=get_remote_address)
-
 app = FastAPI()
-
-# Connect the limiter to the app
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
-
-# --- CORS ---
-origins = [
-    "http://localhost:5173",
-    "*" 
-]
-
+origins = ["http://localhost:5173", "http://127.0.0.1:5173"]
+origins += [origin.strip().rstrip("/") for origin in os.getenv("FRONTEND_ORIGINS", "").split(",")
+            if origin.strip() and origin.strip() != "*"]
 app.add_middleware(
-    CORSMiddleware,
-    allow_origins=origins,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    CORSMiddleware, allow_origins=origins, allow_credentials=False,
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
-# --- Database Connection Logic ---
 MONGO_URI = os.getenv("MONGO_URI")
 MONGO_USER = os.getenv("MONGO_USER")
 MONGO_PASSWORD = os.getenv("MONGO_PASSWORD")
 MONGO_CLUSTER = os.getenv("MONGO_CLUSTER")
-
-client = None
-db = None
-users_col = None
-trees_col = None
-msgs_col = None
-
-if MONGO_URI and not MONGO_URI.startswith("mongodb"):
+if MONGO_URI and not MONGO_URI.startswith(("mongodb://", "mongodb+srv://")):
     MONGO_URI = None
-
 if not MONGO_URI and MONGO_USER and MONGO_PASSWORD and MONGO_CLUSTER:
-    try:
-        clean_cluster = MONGO_CLUSTER.replace("mongodb+srv://", "").replace("/", "")
-        MONGO_URI = f"mongodb+srv://{quote_plus(MONGO_USER)}:{quote_plus(MONGO_PASSWORD)}@{clean_cluster}/?retryWrites=true&w=majority"
-    except Exception as e:
-        print(f"Error constructing URI: {e}")
+    cluster = MONGO_CLUSTER.replace("mongodb+srv://", "").strip("/")
+    MONGO_URI = f"mongodb+srv://{quote_plus(MONGO_USER)}:{quote_plus(MONGO_PASSWORD)}@{cluster}/?retryWrites=true&w=majority"
 
-try:
-    if MONGO_URI:
-        client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
-        db = client["decomytree"]
-        users_col = db["users"]
-        trees_col = db["trees"]
-        msgs_col = db["messages"]
-        client.server_info()
-        print("✅ Connected to MongoDB successfully!")
-except Exception as e:
-    print(f"❌ Failed to connect to MongoDB: {e}")
-    client = None
-    users_col = None
+client = db = users_col = trees_col = msgs_col = sessions_col = None
+if MONGO_URI:
+    try:
+        client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000, tz_aware=True)
+        client.admin.command("ping")
+        db = client[DB_NAME]
+        users_col, trees_col, msgs_col, sessions_col = (
+            db["users"], db["trees"], db["messages"], db["sessions"]
+        )
+        sessions_col.create_index("expiresAt", expireAfterSeconds=0)
+        sessions_col.create_index("tokenHash", unique=True)
+        users_col.create_index("username", unique=True)
+    except PyMongoError:
+        # Do not print driver error strings which may contain connection details.
+        print("Database connection or index setup failed; check configuration and duplicate usernames.")
+        client = db = users_col = trees_col = msgs_col = sessions_col = None
+
+
+def now_utc():
+    return datetime.now(timezone.utc)
+
 
 def check_db():
-    if users_col is None:
-        raise HTTPException(status_code=503, detail="Database connection failed or not initialized.")
+    if users_col is None or sessions_col is None:
+        raise HTTPException(status_code=503, detail="Database unavailable.")
 
-# --- Models ---
+
+@app.exception_handler(PyMongoError)
+def db_error(_request: Request, _exc: PyMongoError):
+    from fastapi.responses import JSONResponse
+    return JSONResponse(status_code=503, content={"detail": "Database unavailable."})
+
+
 class UserAuth(BaseModel):
-    username: str
-    password: str
+    # Do not trim usernames or impose new minimum lengths during legacy login.
+    username: str = Field(min_length=1, max_length=256)
+    password: str = Field(min_length=1, max_length=1024)
+
 
 class TreeCreate(BaseModel):
-    name: str
-    pin: str
-    ownerId: str
+    name: str = Field(min_length=1, max_length=100)
+
 
 class MessageCreate(BaseModel):
-    treeId: str
-    content: str
-    sender: str
-    color: str
+    treeId: str = Field(min_length=1, max_length=100)
+    content: str = Field(min_length=1, max_length=300)
+    sender: str = Field(max_length=20)
+    color: str = Field(max_length=20)
 
-class Tree(BaseModel):
-    id: str
-    ownerId: str
-    name: str
-    pin: str
-    createdAt: str
-    theme: str
 
-class Message(BaseModel):
-    id: str
-    treeId: str
-    content: str
-    sender: str
-    color: str
-    createdAt: str
+bearer = HTTPBearer(auto_error=False)
 
-# --- Routes ---
+
+def optional_user(credentials: HTTPAuthorizationCredentials | None = Depends(bearer)):
+    check_db()
+    if credentials is None:
+        return None
+    token = credentials.credentials
+    if len(token) > 128:
+        raise HTTPException(status_code=401, detail="Invalid or expired session.")
+    session = sessions_col.find_one({"tokenHash": token_digest(token), "expiresAt": {"$gt": now_utc()}})
+    if session:
+        user = users_col.find_one({"id": session["userId"]}, {"_id": 0, "id": 1, "username": 1})
+        if user:
+            return user
+    raise HTTPException(status_code=401, detail="Invalid or expired session.")
+
+
+def require_user(user=Depends(optional_user)):
+    if user is None:
+        raise HTTPException(status_code=401, detail="Please log in.")
+    return user
+
+
+def issue_session(user):
+    token = new_session_token()
+    sessions_col.insert_one({
+        "tokenHash": token_digest(token), "userId": user["id"],
+        "expiresAt": now_utc() + timedelta(days=SESSION_DAYS),
+    })
+    return {"id": user["id"], "username": user["username"], "token": token}
+
+
+def season_of(tree):
+    return tree.get("season", LEGACY_SEASON)
+
+
+def unlock_at(tree):
+    # Midnight UTC on Christmas Day == 05:30 IST.
+    return datetime(season_of(tree), 12, 25, tzinfo=timezone.utc)
+
+
+def find_tree(tree_id):
+    check_db()
+    tree = trees_col.find_one({"id": tree_id})
+    if tree is None:
+        raise HTTPException(status_code=404, detail="Tree not found.")
+    return tree
+
+
+def is_owner(tree, user):
+    return user is not None and tree["ownerId"] == user["id"]
+
+
+def tree_view(tree, user):
+    # Allow-listed fields only: never return owner IDs or legacy PINs.
+    return {
+        "id": tree["id"], "name": tree["name"], "createdAt": tree["createdAt"],
+        "theme": tree.get("theme", "classic"), "season": season_of(tree),
+        "isOwner": is_owner(tree, user), "archived": season_of(tree) != SEASON_YEAR,
+        "unlockAt": unlock_at(tree).isoformat(),
+    }
+
 
 @app.get("/")
 def read_root():
     check_db()
-    return {"status": "DecoMyTree API running & DB Connected"}
+    return {"status": "DecoMyTree API running & DB Connected", "season": SEASON_YEAR}
+
+
+@app.get("/season")
+def get_season():
+    return {"year": SEASON_YEAR}
+
 
 @app.post("/signup")
-@limiter.limit("5/minute") # Protect creating accounts
-def signup(request: Request, user: UserAuth):
+@limiter.limit("5/minute")
+def signup(request: Request, response: Response, user: UserAuth):
     check_db()
+    if not user.username.strip() or len(user.username) > 64 or len(user.password) < 8:
+        raise HTTPException(status_code=422, detail="Use a username of 1–64 characters and a password of at least 8 characters.")
+    if users_col.find_one({"username": user.username}):
+        raise HTTPException(status_code=409, detail="Username already taken.")
+    record = {"id": str(uuid.uuid4()), "username": user.username, "password_hash": hash_password(user.password)}
     try:
-        if users_col.find_one({"username": user.username}):
-            raise HTTPException(status_code=400, detail="Username already taken")
-        
-        user_id = str(uuid.uuid4())
-        users_col.insert_one({
-            "id": user_id,
-            "username": user.username,
-            "password": user.password
-        })
-        return {"id": user_id, "username": user.username}
-    except PyMongoError as e:
-        raise HTTPException(status_code=500, detail="Database error")
+        users_col.insert_one(record)
+    except DuplicateKeyError:
+        raise HTTPException(status_code=409, detail="Username already taken.")
+    response.headers["Cache-Control"] = "no-store"
+    return issue_session(record)
+
 
 @app.post("/login")
-@limiter.limit("10/minute") # Protect brute force
-def login(request: Request, user: UserAuth):
+@limiter.limit("10/minute")
+def login(request: Request, response: Response, user: UserAuth):
     check_db()
-    try:
-        u = users_col.find_one({"username": user.username, "password": user.password})
-        if u:
-            return {"id": u["id"], "username": u["username"]}
-        raise HTTPException(status_code=401, detail="Invalid credentials")
-    except PyMongoError:
-        raise HTTPException(status_code=500, detail="Database connection failed")
+    record = users_col.find_one({"username": user.username})
+    if not record or not password_matches(record, user.password):
+        raise HTTPException(status_code=401, detail="Invalid credentials.")
+    if "password" in record:
+        upgrade_legacy_password(users_col, record)
+        # Re-read to handle a concurrent migration safely.
+        record = users_col.find_one({"id": record["id"]})
+        if not record or not password_matches(record, user.password):
+            raise HTTPException(status_code=401, detail="Invalid credentials.")
+    response.headers["Cache-Control"] = "no-store"
+    return issue_session(record)
 
-@app.post("/trees", response_model=Tree)
-@limiter.limit("5/minute") # Protect creating too many trees
-def create_tree(request: Request, tree_in: TreeCreate):
+
+@app.get("/me")
+def me(response: Response, user=Depends(require_user)):
+    response.headers["Cache-Control"] = "no-store"
+    return user
+
+
+@app.post("/logout")
+def logout(credentials: HTTPAuthorizationCredentials | None = Depends(bearer)):
     check_db()
-    try:
-        tree_id = str(uuid.uuid4())
-        new_tree = {
-            "id": tree_id,
-            "ownerId": tree_in.ownerId,
-            "name": tree_in.name,
-            "pin": tree_in.pin,
-            "createdAt": datetime.now().isoformat(),
-            "theme": "classic"
-        }
-        trees_col.insert_one(new_tree)
-        new_tree.pop("_id")
-        return new_tree
-    except PyMongoError as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    if credentials:
+        sessions_col.delete_one({"tokenHash": token_digest(credentials.credentials)})
+    return {"status": "logged out"}
 
-@app.get("/trees/{tree_id}", response_model=Tree)
-def get_tree(tree_id: str):
-    check_db()
-    try:
-        tree = trees_col.find_one({"id": tree_id}, {"_id": 0})
-        if not tree:
-            raise HTTPException(status_code=404, detail="Tree not found")
-        return tree
-    except PyMongoError:
-        raise HTTPException(status_code=500, detail="DB Error")
 
-@app.get("/user-trees/{user_id}", response_model=List[Tree])
-def get_user_trees(user_id: str):
-    check_db()
-    try:
-        cursor = trees_col.find({"ownerId": user_id}, {"_id": 0})
-        trees = list(cursor)
-        trees.sort(key=lambda x: x["createdAt"], reverse=True)
-        return trees
-    except PyMongoError:
-        return []
+@app.post("/trees")
+@limiter.limit("5/minute")
+def create_tree(request: Request, tree_in: TreeCreate, user=Depends(require_user)):
+    if not tree_in.name.strip():
+        raise HTTPException(status_code=422, detail="Tree name cannot be blank.")
+    tree = {
+        "id": str(uuid.uuid4()), "ownerId": user["id"], "name": tree_in.name.strip(),
+        "createdAt": now_utc().isoformat(), "theme": "classic", "season": SEASON_YEAR,
+    }
+    trees_col.insert_one(tree)
+    return tree_view(tree, user)
 
-@app.post("/messages", response_model=Message)
-@limiter.limit("10/minute") # Protect spamming messages
+
+@app.get("/trees/{tree_id}")
+def get_tree(tree_id: str, response: Response, user=Depends(optional_user)):
+    response.headers["Cache-Control"] = "no-store"
+    return tree_view(find_tree(tree_id), user)
+
+
+@app.get("/user-trees")
+def get_user_trees(response: Response, user=Depends(require_user)):
+    response.headers["Cache-Control"] = "no-store"
+    trees = list(trees_col.find({"ownerId": user["id"]}))
+    trees.sort(key=lambda t: (season_of(t), t["createdAt"]), reverse=True)
+    return [tree_view(t, user) for t in trees]
+
+
+@app.post("/messages")
+@limiter.limit("10/minute")
 def add_message(request: Request, msg_in: MessageCreate):
-    check_db()
-    try:
-        msg_id = str(uuid.uuid4())
-        new_msg = {
-            "id": msg_id,
-            "treeId": msg_in.treeId,
-            "content": msg_in.content,
-            "sender": msg_in.sender,
-            "color": msg_in.color,
-            "createdAt": datetime.now().isoformat()
-        }
-        msgs_col.insert_one(new_msg)
-        new_msg.pop("_id")
-        return new_msg
-    except PyMongoError as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    tree = find_tree(msg_in.treeId)
+    if season_of(tree) != SEASON_YEAR:
+        raise HTTPException(status_code=409, detail="This tree is archived.")
+    if not msg_in.content.strip() or msg_in.color not in COLORS:
+        raise HTTPException(status_code=422, detail="Invalid message or ornament color.")
+    message = {
+        "id": str(uuid.uuid4()), "treeId": tree["id"], "content": msg_in.content,
+        "sender": msg_in.sender.strip() or "Anonymous", "color": msg_in.color,
+        "createdAt": now_utc().isoformat(),
+    }
+    msgs_col.insert_one(message)
+    # Messages remain plaintext in MongoDB, not in public API responses.
+    return {"id": message["id"], "treeId": tree["id"], "color": message["color"]}
 
-@app.get("/messages/{tree_id}", response_model=List[Message])
-def get_messages(tree_id: str):
-    check_db()
-    try:
-        cursor = msgs_col.find({"treeId": tree_id}, {"_id": 0})
-        msgs = list(cursor)
-        msgs.sort(key=lambda x: x["createdAt"], reverse=True)
 
-        # --- Secret Santa Date Logic ---
-        now = datetime.now()
-        is_locked = False
-        
-        # Locked: Nov (11) OR Dec (12) before the 25th Midnight UTC
-        if now.month == 11: 
-            is_locked = True
-        elif now.month == 12:
-            # Unlocks at 00:00 UTC on Dec 25th (5:30 AM IST)
-            if now.day < 25:
-                is_locked = True
-        
-        if is_locked:
-            for m in msgs:
-                m["content"] = "🎁 Wrapped until Dec 25th!"
+@app.get("/messages/{tree_id}")
+def get_messages(tree_id: str, response: Response, user=Depends(optional_user)):
+    tree = find_tree(tree_id)
+    owner = is_owner(tree, user)
+    locked = now_utc() < unlock_at(tree)
+    response.headers["Cache-Control"] = "no-store"
+    msgs = list(msgs_col.find({"treeId": tree_id}, {"_id": 0}))
+    msgs.sort(key=lambda m: m["createdAt"], reverse=True)
+    return [{
+        "id": m["id"], "treeId": m["treeId"], "color": m["color"],
+        "createdAt": m["createdAt"], "sender": m["sender"] if owner else None,
+        "content": m["content"] if owner and not locked else None,
+        "canRead": owner and not locked,
+    } for m in msgs]
 
-        return msgs
-    except PyMongoError:
-        return []
 
 @app.delete("/messages/{message_id}")
-def delete_message(message_id: str, user_id: str = Query(..., description="The ID of the user requesting deletion")):
-    check_db()
-    try:
-        message = msgs_col.find_one({"id": message_id})
-        if not message:
-            raise HTTPException(status_code=404, detail="Message not found")
-        
-        tree_id = message.get("treeId")
-        tree = trees_col.find_one({"id": tree_id})
-        if not tree:
-            raise HTTPException(status_code=404, detail="Associated tree not found")
-
-        if tree.get("ownerId") != user_id:
-            raise HTTPException(status_code=403, detail="Permission denied. Only the tree owner can delete messages.")
-
-        result = msgs_col.delete_one({"id": message_id})
-        
-        if result.deleted_count == 1:
-            return {"status": "deleted", "id": message_id}
-        else:
-            raise HTTPException(status_code=500, detail="Failed to delete message")
-
-    except PyMongoError as e:
-        raise HTTPException(status_code=500, detail="Database error during deletion")
+def delete_message(message_id: str, user=Depends(require_user)):
+    message = msgs_col.find_one({"id": message_id})
+    if message is None:
+        raise HTTPException(status_code=404, detail="Message not found.")
+    tree = find_tree(message["treeId"])
+    if not is_owner(tree, user):
+        raise HTTPException(status_code=403, detail="Only the owner may delete messages.")
+    if season_of(tree) != SEASON_YEAR:
+        raise HTTPException(status_code=409, detail="This tree is archived.")
+    if msgs_col.delete_one({"id": message_id, "treeId": tree["id"]}).deleted_count != 1:
+        raise HTTPException(status_code=404, detail="Message not found.")
+    return {"status": "deleted", "id": message_id}

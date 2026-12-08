@@ -2,3 +2,7 @@ db.json
 .env
 node_modules/
 venv/
+
+dist/
+.pytest_cache/
+__pycache__/

@@ -9,9 +9,12 @@ import {
 
 // Configuration
 const isLocal = window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1";
-const API_URL = isLocal
+const API_URL = (import.meta.env.VITE_API_URL || (isLocal
   ? "http://localhost:8000"
-  : "https://deco-my-tree-clone.onrender.com";
+  : "https://deco-my-tree-clone.onrender.com")).replace(/\/$/, '');
+const SESSION_KEY = 'deco_session_token';
+const sessionConfig = (token) => token ? { headers: { Authorization: `Bearer ${token}` } } : {};
+const ornamentColors = { red: "bg-red-500", gold: "bg-yellow-400", blue: "bg-blue-500", purple: "bg-purple-500", green: "bg-green-400", silver: "bg-gray-300" };
 
 // --- Styles & Helpers ---
 const SNOW_ANIMATION = `
@@ -41,7 +44,7 @@ const Snowfall = () => {
 };
 
 const Ornament = ({ type, color, onClick }) => {
-  const colors = { red: "bg-red-500", gold: "bg-yellow-400", blue: "bg-blue-500", purple: "bg-purple-500", green: "bg-green-400", silver: "bg-gray-300" };
+  const colors = ornamentColors;
   return (
     <div onClick={(e) => { e.stopPropagation(); onClick(); }} className={`w-10 h-10 rounded-full shadow-lg cursor-pointer transform hover:scale-110 transition-all duration-300 border-2 border-white/30 flex items-center justify-center relative ${colors[color] || colors.red}`}>
       <div className="w-1 h-3 bg-yellow-600 absolute -top-3 left-1/2 -translate-x-1/2 rounded-t-sm"></div>
@@ -66,10 +69,10 @@ const AuthModal = ({ onClose, onLoginSuccess }) => {
     try {
       const endpoint = isSignup ? '/signup' : '/login';
       const res = await axios.post(`${API_URL}${endpoint}`, { username, password });
-      onLoginSuccess(res.data); // Expecting { id, username }
+      await onLoginSuccess(res.data);
       onClose();
     } catch (e) {
-      setError(e.response?.data?.detail || "Authentication failed");
+      setError(typeof e.response?.data?.detail === "string" ? e.response.data.detail : "Authentication failed");
     } finally {
       setLoading(false);
     }
@@ -114,7 +117,7 @@ const WriteModal = ({ onClose, onSend, senderName, setSenderName, newMessage, se
       <div className="bg-white rounded-3xl w-full max-w-md p-6 shadow-2xl relative overflow-hidden">
         <button onClick={onClose} className="absolute top-4 right-4 text-gray-400 hover:text-gray-600"><X size={24} /></button>
         <h2 className="text-2xl font-bold text-gray-800 mb-2 font-serif flex items-center gap-2"><MessageCircle className="text-red-500" /> Leave a Message</h2>
-        <div className="mb-6 flex justify-between px-2">{['red', 'gold', 'blue', 'green', 'purple', 'silver'].map(c => <button key={c} onClick={() => setSelectedColor(c)} className={`w-10 h-10 rounded-full border-4 ${selectedColor === c ? 'border-gray-800 scale-110' : 'border-transparent hover:scale-105'}`}><div className={`w-full h-full rounded-full bg-${c === 'gold' ? 'yellow-400' : c === 'silver' ? 'gray-300' : c + '-500'}`} /></button>)}</div>
+        <div className="mb-6 flex justify-between px-2">{['red', 'gold', 'blue', 'green', 'purple', 'silver'].map(c => <button key={c} onClick={() => setSelectedColor(c)} className={`w-10 h-10 rounded-full border-4 ${selectedColor === c ? 'border-gray-800 scale-110' : 'border-transparent hover:scale-105'}`}><div className={`w-full h-full rounded-full ${ornamentColors[c]}`} /></button>)}</div>
         <div className="space-y-4">
           <input type="text" placeholder="Your Name / Santa" className="w-full bg-gray-50 border rounded-xl px-4 py-2" value={senderName} onChange={e => setSenderName(e.target.value)} maxLength={20} />
           <textarea placeholder="Write a message..." className="w-full bg-gray-50 border rounded-xl px-4 py-3 h-32 resize-none" value={newMessage} onChange={e => setNewMessage(e.target.value)} maxLength={300}></textarea>
@@ -125,37 +128,19 @@ const WriteModal = ({ onClose, onSend, senderName, setSenderName, newMessage, se
   );
 };
 
-const ReadModal = ({ onClose, msg, isOwner, onDelete }) => {
-  // --- SECRET SANTA LOGIC (UPDATED) ---
-  const now = new Date();
-  const month = now.getMonth(); // 0 = Jan, 11 = Dec
-  const day = now.getDate();
-  const hour = now.getHours();
-
-  const isNovember = month === 10;
-  const isDecemberPreChristmas = month === 11 && (day < 25 || (day === 25 && hour < 5));
-  const isLockedSeason = isNovember || isDecemberPreChristmas;
-
-  let displayTitle = `From: ${msg?.sender}`;
-  let displayContent = msg?.content;
-  let canRead = true;
-  let icon = <Sparkles className="text-white w-8 h-8" />;
-
-  // 1. Guest Check (Never can read)
-  if (!isOwner) {
-    displayTitle = "🔒 Secret Message";
-    displayContent = "Only the tree owner can read this message!";
-    canRead = false;
-    icon = <Lock className="text-white w-8 h-8" />;
-  }
-  // 2. Time Check (Owner locked during build-up season)
-  else if (isLockedSeason) {
-    // Show SENDER NAME, but hide Content
-    // displayTitle remains "From: {sender}"
-    displayContent = "This message is wrapped until Christmas morning (Dec 25th, 5:00 AM).";
-    canRead = false;
-    icon = <Gift className="text-white w-8 h-8" />;
-  }
+const ReadModal = ({ onClose, msg, isOwner, archived, unlockAt, onDelete }) => {
+  // The API decides what is readable; the browser clock never grants access.
+  const canRead = msg.canRead === true && isOwner;
+  const unlockLabel = new Date(unlockAt).toLocaleString(undefined, {
+    dateStyle: 'medium', timeStyle: 'short'
+  });
+  let displayTitle = isOwner ? `From: ${msg.sender || 'Anonymous'}` : "🔒 Secret Message";
+  let displayContent = canRead ? msg.content : (
+    isOwner ? `This message is wrapped until ${unlockLabel}.` : "Only the tree owner can read this message!"
+  );
+  const icon = canRead ? <Sparkles className="text-white w-8 h-8" /> : (
+    isOwner ? <Gift className="text-white w-8 h-8" /> : <Lock className="text-white w-8 h-8" />
+  );
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in">
@@ -163,7 +148,7 @@ const ReadModal = ({ onClose, msg, isOwner, onDelete }) => {
         <button onClick={onClose} className="absolute top-4 right-4 text-gray-400 hover:text-gray-600"><X size={24} /></button>
 
         {/* Delete Button for Owner */}
-        {isOwner && (
+        {isOwner && !archived && (
           <button
             onClick={() => onDelete(msg.id)}
             className="absolute top-4 left-4 text-red-300 hover:text-red-500 transition-colors p-2"
@@ -173,7 +158,7 @@ const ReadModal = ({ onClose, msg, isOwner, onDelete }) => {
           </button>
         )}
 
-        <div className={`w-16 h-16 rounded-full mx-auto mb-4 flex items-center justify-center bg-${msg?.color === 'gold' ? 'yellow-400' : msg?.color === 'silver' ? 'gray-300' : msg?.color + '-500' || 'red-500'} shadow-lg`}>
+        <div className={`w-16 h-16 rounded-full mx-auto mb-4 flex items-center justify-center ${ornamentColors[msg?.color] || ornamentColors.red} shadow-lg`}>
           {icon}
         </div>
 
@@ -188,7 +173,7 @@ const ReadModal = ({ onClose, msg, isOwner, onDelete }) => {
 
         {!canRead && isOwner && (
           <p className="mt-4 text-xs text-red-500 font-bold uppercase tracking-wider">
-            Unlocks: Dec 25th, 5:00 AM
+            Unlocks: {unlockLabel}
           </p>
         )}
 
@@ -200,14 +185,13 @@ const ReadModal = ({ onClose, msg, isOwner, onDelete }) => {
 
 // --- Main Views ---
 
-const LandingView = ({ onCreate, onOpenAuth, currentUser, userTrees, onLoadTree, onLogout }) => {
+const LandingView = ({ onCreate, onOpenAuth, currentUser, userTrees, onLoadTree, onLogout, season }) => {
   const [nameInput, setNameInput] = useState('');
-  const [pinInput, setPinInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
 
   const handleSubmit = async () => {
     setIsLoading(true);
-    await onCreate(nameInput, pinInput);
+    await onCreate(nameInput);
     setIsLoading(false);
   };
 
@@ -235,19 +219,19 @@ const LandingView = ({ onCreate, onOpenAuth, currentUser, userTrees, onLoadTree,
       </div>
 
       <div className="mb-8 animate-bounce"><TreePine size={80} className="text-green-400 drop-shadow-lg mx-auto" /></div>
-      <h1 className="text-5xl font-bold mb-4 font-serif text-yellow-300 drop-shadow-md">Deco My Tree ka clone </h1>
+      <h1 className="text-5xl font-bold mb-4 font-serif text-yellow-300 drop-shadow-md">Deco My Tree ka clone {season}</h1>
       <h1 className="text-4xl font-bold mb-4 font-serif text-yellow-300 drop-shadow-md">that nalin made cause he was angry at the original</h1>
 
       {currentUser ? (
         <>
           {userTrees.length > 0 && (
             <div className="w-full max-w-sm mb-6">
-              <p className="text-lg text-green-100 mb-4">Welcome back! Continue to your tree:</p>
+              <p className="text-lg text-green-100 mb-4">Welcome back! Your trees:</p>
               <div className="flex flex-col gap-3">
                 {userTrees.map(tree => (
                   <button key={tree.id} onClick={() => onLoadTree(tree.id)} className="w-full bg-white/10 hover:bg-white/20 p-4 rounded-xl text-left flex justify-between items-center transition-all border border-white/10">
                     <span className="font-bold">{tree.name}</span>
-                    <span className="text-xs text-green-300">Open &rarr;</span>
+                    <span className="text-xs text-green-300">{tree.season}{tree.archived ? " · Archive" : " · Open"} &rarr;</span>
                   </button>
                 ))}
               </div>
@@ -258,13 +242,10 @@ const LandingView = ({ onCreate, onOpenAuth, currentUser, userTrees, onLoadTree,
 
           <div className="bg-white/10 backdrop-blur-md p-6 rounded-2xl w-full max-w-sm border border-white/20 shadow-xl">
             <div className="space-y-4">
-              <input type="text" placeholder="Tree Name" className="w-full px-4 py-3 rounded-xl text-slate-900 outline-none font-medium" value={nameInput} onChange={(e) => setNameInput(e.target.value)} />
-              <div className="relative">
-                <input type="text" inputMode="numeric" maxLength={4} placeholder="Set PIN (Backup Access)" className="w-full px-4 py-3 rounded-xl text-slate-900 outline-none font-medium tracking-widest" value={pinInput} onChange={(e) => setPinInput(e.target.value.replace(/\D/g, ''))} />
-                <Lock className="absolute right-3 top-3.5 text-gray-400 w-5 h-5" />
-              </div>
+              <input type="text" placeholder="Tree Name" maxLength={100} className="w-full px-4 py-3 rounded-xl text-slate-900 outline-none font-medium" value={nameInput} onChange={(e) => setNameInput(e.target.value)} />
+
             </div>
-            <button onClick={handleSubmit} disabled={!nameInput || pinInput.length < 4 || isLoading} className="w-full mt-6 bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white font-bold py-3 rounded-xl shadow-lg flex items-center justify-center gap-2">
+            <button onClick={handleSubmit} disabled={!nameInput.trim() || isLoading} className="w-full mt-6 bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white font-bold py-3 rounded-xl shadow-lg flex items-center justify-center gap-2">
               {isLoading ? <RefreshCw className="animate-spin" /> : <TreePine size={20} />} {isLoading ? "Creating..." : "Create Tree"}
             </button>
           </div>
@@ -285,12 +266,13 @@ const LandingView = ({ onCreate, onOpenAuth, currentUser, userTrees, onLoadTree,
 // --- App Controller ---
 
 export default function DecoMyTree() {
-  const [view, setView] = useState('landing'); // landing, tree, loading
+  const [view, setView] = useState('loading'); // landing, tree, loading
   const [treeData, setTreeData] = useState(null);
   const [messages, setMessages] = useState([]);
 
   // User State
-  const [currentUser, setCurrentUser] = useState(() => JSON.parse(localStorage.getItem('deco_user_account')) || null);
+  const [currentUser, setCurrentUser] = useState(null);
+  const [season, setSeason] = useState(2026);
   const [userTrees, setUserTrees] = useState([]);
 
   // Modals
@@ -303,96 +285,130 @@ export default function DecoMyTree() {
   const [senderName, setSenderName] = useState('');
   const [selectedColor, setSelectedColor] = useState('red');
 
-  useEffect(() => {
-    // Check URL for direct link
-    const params = new URLSearchParams(window.location.search);
-    const treeId = params.get('treeId');
-    if (treeId) loadTree(treeId);
-    else if (currentUser) fetchUserTrees(currentUser.id);
-  }, []);
-
-  const fetchUserTrees = async (uid) => {
-    try {
-      const res = await axios.get(`${API_URL}/user-trees/${uid}`);
-      setUserTrees(res.data);
-    } catch (e) { console.error("Failed to fetch trees", e); }
-  };
-
-  const handleAuthSuccess = (user) => {
-    setCurrentUser(user);
-    localStorage.setItem('deco_user_account', JSON.stringify(user));
-    fetchUserTrees(user.id);
-  };
-
-  const handleLogout = () => {
+  const token = () => localStorage.getItem(SESSION_KEY);
+  const auth = () => sessionConfig(token());
+  const clearSession = () => {
+    localStorage.removeItem(SESSION_KEY);
     setCurrentUser(null);
     setUserTrees([]);
-    localStorage.removeItem('deco_user_account');
+    setReadMsg(null);
+    setMessages([]);
+    setTreeData(null);
+  };
 
-    // If currently viewing a tree, stay there but as a visitor
-    if (view === 'tree') {
-      alert("Logged out. You are now viewing this tree as a guest.\n(Only the owner can read messages)");
-    } else {
-      setView('landing');
-      window.history.pushState({}, '', window.location.pathname);
+  const fetchUserTrees = async (sessionToken = token()) => {
+    if (!sessionToken) return;
+    try {
+      const res = await axios.get(`${API_URL}/user-trees`, sessionConfig(sessionToken));
+      if (token() === sessionToken) setUserTrees(res.data);
+    } catch (e) {
+      if (e.response?.status === 401 && token() === sessionToken) {
+        clearSession();
+        setView('landing');
+      } else console.error("Failed to fetch trees", e);
     }
   };
 
-  const loadTree = async (tid) => {
+  const loadTree = async (tid, sessionToken = token()) => {
+    setReadMsg(null);
     setView('loading');
     try {
-      const tRes = await axios.get(`${API_URL}/trees/${tid}`);
+      const config = sessionConfig(sessionToken);
+      const [tRes, mRes] = await Promise.all([
+        axios.get(`${API_URL}/trees/${tid}`, config),
+        axios.get(`${API_URL}/messages/${tid}`, config)
+      ]);
+      if (token() !== sessionToken) return;
       setTreeData(tRes.data);
-      const mRes = await axios.get(`${API_URL}/messages/${tid}`);
       setMessages(mRes.data);
       setView('tree');
     } catch (e) {
-      alert("Tree not found");
+      if (token() !== sessionToken) return;
+      if (e.response?.status === 401 && sessionToken) {
+        clearSession();
+        return loadTree(tid, null);
+      }
+      alert(e.response?.status === 404 ? "Tree not found" : "Could not load tree. Please try again.");
       setView('landing');
     }
   };
 
-  const createTree = async (name, pin) => {
+  useEffect(() => {
+    const initialize = async () => {
+      // Legacy localStorage account IDs aren't proof of authentication.
+      localStorage.removeItem('deco_user_account');
+      const treeId = new URLSearchParams(window.location.search).get('treeId');
+      try {
+        const res = await axios.get(`${API_URL}/season`);
+        setSeason(res.data.year);
+      } catch { /* backend requests below report connection failures */ }
+      const sessionToken = token();
+      if (sessionToken) {
+        try {
+          const res = await axios.get(`${API_URL}/me`, sessionConfig(sessionToken));
+          if (token() === sessionToken) setCurrentUser(res.data);
+        } catch { if (token() === sessionToken) clearSession(); }
+      }
+      if (treeId) await loadTree(treeId);
+      else {
+        await fetchUserTrees();
+        setView('landing');
+      }
+    };
+    initialize();
+  }, []);
+
+  const handleAuthSuccess = async (user) => {
+    localStorage.setItem(SESSION_KEY, user.token);
+    setCurrentUser({ id: user.id, username: user.username });
+    await fetchUserTrees(user.token);
+    if (treeData) await loadTree(treeData.id, user.token);
+  };
+
+  const handleLogout = async () => {
+    const oldToken = token();
+    const treeId = view === 'tree' ? treeData.id : null;
+    clearSession();
+    setView(treeId ? 'loading' : 'landing');
+    try {
+      if (oldToken) await axios.post(`${API_URL}/logout`, {}, sessionConfig(oldToken));
+    } catch { alert("Signed out on this device, but the server could not revoke the session."); }
+    if (treeId) await loadTree(treeId, null);
+    else window.history.pushState({}, '', window.location.pathname);
+  };
+
+  const createTree = async (name) => {
     if (!currentUser) {
       setShowAuth(true);
       return;
     }
-    const ownerId = currentUser.id;
     try {
-      const res = await axios.post(`${API_URL}/trees`, { name, pin, ownerId });
-      if (currentUser) fetchUserTrees(currentUser.id);
-
+      const res = await axios.post(`${API_URL}/trees`, { name }, auth());
+      await fetchUserTrees();
       const newUrl = `${window.location.pathname}?treeId=${res.data.id}`;
       window.history.pushState({ path: newUrl }, '', newUrl);
-
-      loadTree(res.data.id);
-    } catch (e) { alert("Failed to create tree"); }
+      await loadTree(res.data.id);
+    } catch (e) { alert("Failed to create tree. Please log in again if your session has expired."); }
   };
 
   const addMessage = async () => {
     try {
       await axios.post(`${API_URL}/messages`, { treeId: treeData.id, content: newMessage, sender: senderName || "Anonymous", color: selectedColor });
       setShowWrite(false); setNewMessage(''); setSenderName('');
-      const mRes = await axios.get(`${API_URL}/messages/${treeData.id}`);
-      setMessages(mRes.data);
-    } catch (e) { alert("Failed to send"); }
+      await loadTree(treeData.id);
+    } catch (e) { alert(typeof e.response?.data?.detail === 'string' ? e.response.data.detail : "Failed to send"); }
   };
 
   const deleteMessage = async (msgId) => {
     if (!window.confirm("Are you sure you want to delete this message permanently?")) return;
     try {
-      // Pass the current user's ID so the backend can verify they own the tree
-      await axios.delete(`${API_URL}/messages/${msgId}?user_id=${currentUser.id}`);
-      // Optimistic update
+      await axios.delete(`${API_URL}/messages/${msgId}`, auth());
       setMessages(prev => prev.filter(m => m.id !== msgId));
       setReadMsg(null);
-    } catch (e) {
-      console.error("Delete failed", e);
-      alert("Failed to delete message. Ensure you are the owner.");
-    }
+    } catch { alert("Failed to delete message. Ensure you are logged in as the owner."); }
   };
 
-  const isOwner = currentUser && treeData && currentUser.id === treeData.ownerId;
+  const isOwner = Boolean(currentUser && treeData?.isOwner);
 
   // Tree View Render
   if (view === 'loading') return <div className="min-h-screen bg-slate-900 flex items-center justify-center text-white"><RefreshCw className="animate-spin mr-2" /> Loading...</div>;
@@ -405,7 +421,11 @@ export default function DecoMyTree() {
         onOpenAuth={() => setShowAuth(true)}
         currentUser={currentUser}
         userTrees={userTrees}
-        onLoadTree={loadTree}
+        onLoadTree={(id) => {
+          window.history.pushState({}, '', `${window.location.pathname}?treeId=${id}`);
+          loadTree(id);
+        }}
+        season={season}
         onLogout={handleLogout}
       />
       {showAuth && <AuthModal onClose={() => setShowAuth(false)} onLoginSuccess={handleAuthSuccess} />}
@@ -419,13 +439,13 @@ export default function DecoMyTree() {
       {/* Header */}
       <div className="w-full p-4 flex justify-between items-center z-50 backdrop-blur-sm bg-black/20 sticky top-0">
         <div className="text-white font-serif font-bold text-xl drop-shadow-md flex items-center gap-2">
-          <TreePine className="text-green-400" /> {treeData.name}
+          <TreePine className="text-green-400" /> {treeData.name} <span className="text-xs text-green-200">{treeData.season}</span>
         </div>
         <div className="flex gap-2">
           {isOwner && <span className="bg-yellow-500/20 text-yellow-200 px-3 py-1 rounded-full text-xs border border-yellow-500/30 flex items-center font-bold"><Unlock size={12} className="mr-1" /> Owner</span>}
 
           {/* Home Button */}
-          <button onClick={() => { setView('landing'); window.history.pushState({}, '', window.location.pathname); }} className="bg-white/10 hover:bg-white/20 px-3 py-1 rounded-full text-white flex items-center gap-1 text-xs transition-all" title="Go to Homepage">
+          <button onClick={() => { setView('landing'); setTreeData(null); setMessages([]); setReadMsg(null); fetchUserTrees(); window.history.pushState({}, '', window.location.pathname); }} className="bg-white/10 hover:bg-white/20 px-3 py-1 rounded-full text-white flex items-center gap-1 text-xs transition-all" title="Go to Homepage">
             <Home size={12} /> Home
           </button>
 
@@ -474,12 +494,12 @@ export default function DecoMyTree() {
         </div>
       </div>
 
-      <div className="fixed bottom-6 z-50">
+      {treeData.archived ? <p className="fixed bottom-6 z-50 text-white bg-black/40 rounded-full px-5 py-3 text-sm">Archived {treeData.season} tree · read only</p> : <div className="fixed bottom-6 z-50">
         <button onClick={() => setShowWrite(true)} className="bg-gradient-to-r from-red-600 to-red-500 text-white font-bold py-4 px-8 rounded-full shadow-2xl flex items-center gap-3 transform hover:-translate-y-1 transition-all"><Gift className="animate-bounce" /> Decorate Tree</button>
-      </div>
+      </div>}
 
       {showWrite && <WriteModal onClose={() => setShowWrite(false)} onSend={addMessage} senderName={senderName} setSenderName={setSenderName} newMessage={newMessage} setNewMessage={setNewMessage} selectedColor={selectedColor} setSelectedColor={setSelectedColor} />}
-      {readMsg && <ReadModal onClose={() => setReadMsg(null)} msg={readMsg} isOwner={isOwner} onDelete={deleteMessage} />}
+      {readMsg && <ReadModal onClose={() => setReadMsg(null)} msg={readMsg} isOwner={isOwner} archived={treeData.archived} unlockAt={treeData.unlockAt} onDelete={deleteMessage} />}
       {showAuth && <AuthModal onClose={() => setShowAuth(false)} onLoginSuccess={handleAuthSuccess} />}
     </div>
   );
